@@ -97,11 +97,8 @@ fn draw_chat(f: &mut Frame, app: &App, area: Rect) {
 
     // Auto-scroll: show last N lines that fit
     let visible = inner_area.height as usize;
-    let skip = if lines.len() > visible + app.scroll_offset as usize {
-        lines.len() - visible - app.scroll_offset as usize
-    } else {
-        0
-    };
+    // scroll_offset is clamped implicitly: saturating_sub prevents underflow, showing top of chat at max scroll
+    let skip = lines.len().saturating_sub(visible).saturating_sub(app.scroll_offset as usize);
 
     let visible_lines: Vec<Line> = lines.into_iter().skip(skip).take(visible).collect();
     f.render_widget(
@@ -126,9 +123,10 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
 
     f.render_widget(input, area);
 
-    // Cursor
+    // Cursor — use char count so multi-byte chars don't shift the cursor column
+    let char_pos = app.input[..app.cursor_pos].chars().count();
     f.set_cursor_position((
-        area.x + app.cursor_pos as u16 + 1,
+        area.x + char_pos as u16 + 1,
         area.y + 1,
     ));
 }
@@ -154,6 +152,9 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_model_picker(f: &mut Frame, app: &App) {
+    if app.models.is_empty() {
+        return;
+    }
     let area = f.area();
     let w = 60.min(area.width.saturating_sub(4));
     let h = 20.min(area.height.saturating_sub(4));
@@ -189,31 +190,87 @@ fn draw_model_picker(f: &mut Frame, app: &App) {
             .border_style(Style::default().fg(Color::Cyan)),
     );
 
-    f.render_widget(list, popup);
+    let mut state = ratatui::widgets::ListState::default();
+    state.select(Some(app.model_picker_index));
+    f.render_stateful_widget(list, popup, &mut state);
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![text.to_string()];
     }
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        if current.is_empty() {
-            current = word.to_string();
-        } else if current.len() + 1 + word.len() > width {
-            lines.push(current);
-            current = word.to_string();
+    let mut result = Vec::new();
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        let indent = &line[..line.len() - trimmed.len()];
+        let effective_width = width.saturating_sub(indent.len()).max(1);
+        let mut current = String::new();
+        for word in trimmed.split_whitespace() {
+            if current.is_empty() {
+                current = word.to_string();
+            } else if current.len() + 1 + word.len() > effective_width {
+                result.push(format!("{indent}{current}"));
+                current = word.to_string();
+            } else {
+                current.push(' ');
+                current.push_str(word);
+            }
+        }
+        if !current.is_empty() {
+            result.push(format!("{indent}{current}"));
         } else {
-            current.push(' ');
-            current.push_str(word);
+            result.push(line.to_string());
         }
     }
-    if !current.is_empty() {
-        lines.push(current);
+    if result.is_empty() {
+        result.push(String::new());
     }
-    if lines.is_empty() {
-        lines.push(String::new());
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wrap_text_basic() {
+        assert_eq!(wrap_text("hello world", 20), vec!["hello world"]);
     }
-    lines
+
+    #[test]
+    fn test_wrap_text_wraps_at_width() {
+        assert_eq!(wrap_text("hello world", 5), vec!["hello", "world"]);
+    }
+
+    #[test]
+    fn test_wrap_text_empty_string() {
+        assert_eq!(wrap_text("", 10), vec![""]);
+    }
+
+    #[test]
+    fn test_wrap_text_zero_width() {
+        assert_eq!(wrap_text("hello world", 0), vec!["hello world"]);
+    }
+
+    #[test]
+    fn test_wrap_text_exact_width() {
+        assert_eq!(wrap_text("hello world", 11), vec!["hello world"]);
+    }
+
+    #[test]
+    fn test_wrap_text_long_word() {
+        assert_eq!(wrap_text("superlongword", 5), vec!["superlongword"]);
+    }
+
+    #[test]
+    fn test_wrap_text_multiple_lines() {
+        let result = wrap_text("one two three four", 9);
+        assert_eq!(result, vec!["one two", "three", "four"]);
+    }
+
+    #[test]
+    fn test_wrap_text_preserves_leading_whitespace() {
+        assert_eq!(wrap_text("  hello world", 20), vec!["  hello world"]);
+        assert_eq!(wrap_text("    code here", 10), vec!["    code", "    here"]);
+    }
 }
