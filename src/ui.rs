@@ -7,26 +7,7 @@ use ratatui::{
     Frame,
 };
 
-pub fn draw(f: &mut Frame, app: &App) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // top bar
-            Constraint::Min(1),   // chat
-            Constraint::Length(3), // input
-            Constraint::Length(1), // status bar
-        ])
-        .split(f.area());
-
-    draw_top_bar(f, app, chunks[0]);
-    draw_chat(f, app, chunks[1]);
-    draw_input(f, app, chunks[2]);
-    draw_status_bar(f, app, chunks[3]);
-
-    if app.model_picker_open {
-        draw_model_picker(f, app);
-    }
-}
+const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 fn mode_color(mode: &Mode) -> Color {
     match mode {
@@ -36,119 +17,375 @@ fn mode_color(mode: &Mode) -> Color {
     }
 }
 
+fn spinner_char() -> char {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    SPINNER[(ms / 80) as usize % SPINNER.len()]
+}
+
+pub fn draw(f: &mut Frame, app: &App) {
+    let area = f.area();
+
+    // Fill entire background with dark base
+    f.render_widget(
+        Block::default().style(Style::default().bg(Color::Rgb(18, 18, 24))),
+        area,
+    );
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // top bar
+            Constraint::Length(1), // separator
+            Constraint::Min(1),   // chat
+            Constraint::Length(1), // input separator
+            Constraint::Length(1), // input
+            Constraint::Length(1), // status bar
+        ])
+        .split(area);
+
+    draw_top_bar(f, app, chunks[0]);
+    draw_separator(f, chunks[1], Color::Rgb(40, 40, 50));
+    draw_chat(f, app, chunks[2]);
+    draw_separator(f, chunks[3], Color::Rgb(40, 40, 50));
+    draw_input(f, app, chunks[4]);
+    draw_status_bar(f, app, chunks[5]);
+
+    if app.model_picker_open {
+        draw_model_picker(f, app);
+    }
+}
+
+fn draw_separator(f: &mut Frame, area: Rect, color: Color) {
+    let line = "─".repeat(area.width as usize);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            line,
+            Style::default().fg(color),
+        )))
+        .style(Style::default().bg(Color::Rgb(18, 18, 24))),
+        area,
+    );
+}
+
 fn draw_top_bar(f: &mut Frame, app: &App, area: Rect) {
     let color = mode_color(&app.mode);
-    let tools = if app.mode.tools_enabled() {
-        " 🔧"
-    } else {
-        ""
-    };
+    let tools_indicator = if app.mode.tools_enabled() { " ⚡" } else { "" };
+
     let line = Line::from(vec![
-        Span::styled(" nim-tui ", Style::default().fg(Color::White).bg(color).add_modifier(Modifier::BOLD)),
-        Span::raw("  "),
-        Span::styled(app.mode.label(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-        Span::styled(tools, Style::default().fg(color)),
-        Span::raw("  │  "),
-        Span::styled(&app.model, Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            " nim-tui ",
+            Style::default()
+                .fg(Color::Rgb(18, 18, 24))
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ", Style::default().bg(Color::Rgb(18, 18, 24))),
+        Span::styled(
+            format!(" {} ", app.mode.label()),
+            Style::default()
+                .fg(Color::Rgb(18, 18, 24))
+                .bg(color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            tools_indicator,
+            Style::default()
+                .fg(color)
+                .bg(Color::Rgb(18, 18, 24)),
+        ),
+        Span::styled(
+            "  │  ",
+            Style::default()
+                .fg(Color::Rgb(60, 60, 75))
+                .bg(Color::Rgb(18, 18, 24)),
+        ),
+        Span::styled(
+            &app.model,
+            Style::default()
+                .fg(Color::Rgb(100, 100, 120))
+                .bg(Color::Rgb(18, 18, 24)),
+        ),
     ]);
-    f.render_widget(Paragraph::new(line), area);
+
+    f.render_widget(
+        Paragraph::new(line).style(Style::default().bg(Color::Rgb(18, 18, 24))),
+        area,
+    );
 }
 
 fn draw_chat(f: &mut Frame, app: &App, area: Rect) {
-    let inner = Block::default()
-        .borders(Borders::LEFT | Borders::RIGHT)
-        .border_style(Style::default().fg(Color::DarkGray));
+    // Inset 1 col on each side for breathing room
+    let inner = Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), area.height);
 
-    let inner_area = inner.inner(area);
-    f.render_widget(inner, area);
-
-    // Build wrapped lines
-    let width = inner_area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = Vec::new();
+    let bg = Style::default().bg(Color::Rgb(18, 18, 24));
 
     for entry in &app.messages {
         let (prefix, style) = match entry.role.as_str() {
-            "user" => ("❯ ", Style::default().fg(Color::Cyan)),
-            "assistant" => ("  ", Style::default().fg(Color::White)),
-            "system" => ("● ", Style::default().fg(Color::DarkGray)),
-            "tool" => ("⚡ ", Style::default().fg(Color::Yellow)),
-            "tool_result" => ("  ↳ ", Style::default().fg(Color::DarkGray)),
-            "error" => ("✗ ", Style::default().fg(Color::Red)),
-            _ => ("  ", Style::default()),
+            "user" => (
+                "❯ ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .bg(Color::Rgb(18, 18, 24))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            "assistant" => (
+                "  ",
+                Style::default()
+                    .fg(Color::Rgb(210, 210, 220))
+                    .bg(Color::Rgb(18, 18, 24)),
+            ),
+            "system" => (
+                "• ",
+                Style::default()
+                    .fg(Color::Rgb(80, 80, 100))
+                    .bg(Color::Rgb(18, 18, 24)),
+            ),
+            "tool" => (
+                "⚡ ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .bg(Color::Rgb(18, 18, 24)),
+            ),
+            "tool_result" => (
+                "  ↳ ",
+                Style::default()
+                    .fg(Color::Rgb(80, 80, 100))
+                    .bg(Color::Rgb(18, 18, 24)),
+            ),
+            "error" => (
+                "✗ ",
+                Style::default()
+                    .fg(Color::Rgb(230, 80, 80))
+                    .bg(Color::Rgb(18, 18, 24)),
+            ),
+            _ => (
+                "  ",
+                bg,
+            ),
         };
 
+        let wrap_indent = " ".repeat(prefix.chars().count());
+        let max_w = inner.width as usize;
+
         for (i, text_line) in entry.content.lines().enumerate() {
-            let p = if i == 0 { prefix } else { "  " };
+            let p = if i == 0 { prefix } else { &wrap_indent };
             let full = format!("{p}{text_line}");
-            // Simple word-wrap
-            for chunk in wrap_text(&full, width) {
-                lines.push(Line::from(Span::styled(chunk, style)));
+
+            // Manual word-wrap
+            if full.len() <= max_w || max_w == 0 {
+                lines.push(Line::from(Span::styled(full, style)));
+            } else {
+                let mut remaining = full.as_str();
+                let mut first = true;
+                while !remaining.is_empty() {
+                    let w = if first { max_w } else { max_w.saturating_sub(wrap_indent.len()) };
+                    first = false;
+                    let cut = if remaining.len() <= w {
+                        remaining.len()
+                    } else {
+                        remaining[..w]
+                            .rfind(' ')
+                            .map(|p| p + 1)
+                            .unwrap_or(w)
+                    };
+                    let (chunk, rest) = remaining.split_at(cut);
+                    let display = if lines.last().map_or(true, |_| !first) && !chunk.starts_with(prefix) && !chunk.starts_with(&wrap_indent) {
+                        format!("{wrap_indent}{chunk}")
+                    } else {
+                        chunk.to_string()
+                    };
+                    lines.push(Line::from(Span::styled(display, style)));
+                    remaining = rest.trim_start();
+                }
             }
         }
-        lines.push(Line::raw("")); // spacing
+        lines.push(Line::styled("", bg)); // blank line between messages
     }
 
+    // Loading spinner
     if app.loading {
+        let spin = spinner_char();
         lines.push(Line::from(Span::styled(
-            "  ⠋ thinking...",
-            Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+            format!("  {spin} thinking..."),
+            Style::default()
+                .fg(Color::Cyan)
+                .bg(Color::Rgb(18, 18, 24))
+                .add_modifier(Modifier::DIM),
         )));
     }
 
-    // Auto-scroll: show last N lines that fit
-    let visible = inner_area.height as usize;
-    // scroll_offset is clamped implicitly: saturating_sub prevents underflow, showing top of chat at max scroll
-    let skip = lines.len().saturating_sub(visible).saturating_sub(app.scroll_offset as usize);
+    // Pending tool confirmation highlight
+    if let Some(pending) = &app.pending_tool_confirmation {
+        let name = &pending.tool_call.function.name;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  ⚠ {name}"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .bg(Color::Rgb(18, 18, 24))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " — press ",
+                Style::default()
+                    .fg(Color::Rgb(100, 100, 120))
+                    .bg(Color::Rgb(18, 18, 24)),
+            ),
+            Span::styled(
+                "y",
+                Style::default()
+                    .fg(Color::Green)
+                    .bg(Color::Rgb(18, 18, 24))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " to confirm, ",
+                Style::default()
+                    .fg(Color::Rgb(100, 100, 120))
+                    .bg(Color::Rgb(18, 18, 24)),
+            ),
+            Span::styled(
+                "n",
+                Style::default()
+                    .fg(Color::Rgb(230, 80, 80))
+                    .bg(Color::Rgb(18, 18, 24))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " to skip",
+                Style::default()
+                    .fg(Color::Rgb(100, 100, 120))
+                    .bg(Color::Rgb(18, 18, 24)),
+            ),
+        ]));
+    }
 
+    let visible = inner.height as usize;
+    let skip = lines.len().saturating_sub(visible).saturating_sub(app.scroll_offset);
     let visible_lines: Vec<Line> = lines.into_iter().skip(skip).take(visible).collect();
+
     f.render_widget(
-        Paragraph::new(visible_lines).wrap(Wrap { trim: false }),
-        inner_area,
+        Paragraph::new(visible_lines)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().bg(Color::Rgb(18, 18, 24))),
+        inner,
     );
 }
 
 fn draw_input(f: &mut Frame, app: &App, area: Rect) {
     let color = mode_color(&app.mode);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(color))
-        .title(Span::styled(
-            format!(" {} ", app.mode.label()),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
 
-    let input = Paragraph::new(app.input.as_str())
-        .block(block)
-        .style(Style::default().fg(Color::White));
+    let line = Line::from(vec![
+        Span::styled(" ", Style::default().bg(Color::Rgb(18, 18, 24))),
+        Span::styled(
+            format!("{} ", app.mode.label()),
+            Style::default()
+                .fg(color)
+                .bg(Color::Rgb(18, 18, 24))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "❯ ",
+            Style::default()
+                .fg(color)
+                .bg(Color::Rgb(18, 18, 24)),
+        ),
+        Span::styled(
+            &app.input,
+            Style::default()
+                .fg(Color::Rgb(220, 220, 230))
+                .bg(Color::Rgb(18, 18, 24)),
+        ),
+    ]);
 
-    f.render_widget(input, area);
+    f.render_widget(
+        Paragraph::new(line).style(Style::default().bg(Color::Rgb(18, 18, 24))),
+        area,
+    );
 
-    // Cursor — use char count so multi-byte chars don't shift the cursor column
-    let char_pos = app.input[..app.cursor_pos].chars().count();
-    f.set_cursor_position((
-        area.x + char_pos as u16 + 1,
-        area.y + 1,
-    ));
+    // Cursor position: " " + "Mode " + "❯ " + input chars up to cursor
+    let mode_label_len = app.mode.label().len() + 1; // "Chat " etc
+    let input_chars = app.input[..app.cursor_pos].chars().count();
+    let cursor_x = 1 + mode_label_len + 2 + input_chars; // space + label + "❯ " + chars
+    f.set_cursor_position((area.x + cursor_x as u16, area.y));
 }
 
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let mode_hint = format!(
-        " Tab:mode  /help  │  {}  │  tools:{}",
-        app.model.split('/').last().unwrap_or(&app.model),
-        if app.mode.tools_enabled() { "on" } else { "off" }
+    let short_model = app.model.split('/').last().unwrap_or(&app.model);
+    let tools = if app.mode.tools_enabled() { "on" } else { "off" };
+
+    let mut spans = vec![
+        Span::styled(
+            " Tab",
+            Style::default()
+                .fg(Color::Rgb(140, 140, 160))
+                .bg(Color::Rgb(25, 25, 35)),
+        ),
+        Span::styled(
+            " mode  ",
+            Style::default()
+                .fg(Color::Rgb(80, 80, 100))
+                .bg(Color::Rgb(25, 25, 35)),
+        ),
+        Span::styled(
+            "/help",
+            Style::default()
+                .fg(Color::Rgb(140, 140, 160))
+                .bg(Color::Rgb(25, 25, 35)),
+        ),
+        Span::styled(
+            "  │  ",
+            Style::default()
+                .fg(Color::Rgb(50, 50, 65))
+                .bg(Color::Rgb(25, 25, 35)),
+        ),
+        Span::styled(
+            short_model,
+            Style::default()
+                .fg(Color::Rgb(100, 100, 120))
+                .bg(Color::Rgb(25, 25, 35)),
+        ),
+        Span::styled(
+            "  │  ",
+            Style::default()
+                .fg(Color::Rgb(50, 50, 65))
+                .bg(Color::Rgb(25, 25, 35)),
+        ),
+        Span::styled(
+            format!("tools:{tools}"),
+            Style::default()
+                .fg(if app.mode.tools_enabled() {
+                    Color::Green
+                } else {
+                    Color::Rgb(80, 80, 100)
+                })
+                .bg(Color::Rgb(25, 25, 35)),
+        ),
+    ];
+
+    if !app.status.is_empty() {
+        spans.push(Span::styled(
+            "  │  ",
+            Style::default()
+                .fg(Color::Rgb(50, 50, 65))
+                .bg(Color::Rgb(25, 25, 35)),
+        ));
+        spans.push(Span::styled(
+            &app.status,
+            Style::default()
+                .fg(Color::Cyan)
+                .bg(Color::Rgb(25, 25, 35)),
+        ));
+    }
+
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(25, 25, 35))),
+        area,
     );
-
-    let status_text = if app.status.is_empty() {
-        mode_hint
-    } else {
-        format!("{} │ {}", app.status, mode_hint)
-    };
-
-    let bar = Paragraph::new(Line::from(Span::styled(
-        status_text,
-        Style::default().fg(Color::DarkGray),
-    )));
-    f.render_widget(bar, area);
 }
 
 fn draw_model_picker(f: &mut Frame, app: &App) {
@@ -157,14 +394,10 @@ fn draw_model_picker(f: &mut Frame, app: &App) {
     }
     let area = f.area();
     let w = 60.min(area.width.saturating_sub(4));
-    let h = 20.min(area.height.saturating_sub(4));
-    let popup = Rect::new(
-        (area.width - w) / 2,
-        (area.height - h) / 2,
-        w,
-        h,
-    );
+    let h = 20.min(area.height.saturating_sub(6));
+    let popup = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
 
+    // Dim overlay
     f.render_widget(Clear, popup);
 
     let items: Vec<ListItem> = app
@@ -173,11 +406,18 @@ fn draw_model_picker(f: &mut Frame, app: &App) {
         .enumerate()
         .map(|(i, m)| {
             let style = if i == app.model_picker_index {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Rgb(18, 18, 24))
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
             } else if *m == app.model {
-                Style::default().fg(Color::Cyan)
+                Style::default()
+                    .fg(Color::Cyan)
+                    .bg(Color::Rgb(25, 25, 35))
             } else {
-                Style::default().fg(Color::White)
+                Style::default()
+                    .fg(Color::Rgb(180, 180, 195))
+                    .bg(Color::Rgb(25, 25, 35))
             };
             ListItem::new(Span::styled(format!(" {m}"), style))
         })
@@ -185,92 +425,18 @@ fn draw_model_picker(f: &mut Frame, app: &App) {
 
     let list = List::new(items).block(
         Block::default()
-            .title(" Models (↑↓ Enter Esc) ")
+            .title(Span::styled(
+                " Models ↑↓ Enter Esc ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(Color::Rgb(60, 60, 75)))
+            .style(Style::default().bg(Color::Rgb(25, 25, 35))),
     );
 
     let mut state = ratatui::widgets::ListState::default();
     state.select(Some(app.model_picker_index));
     f.render_stateful_widget(list, popup, &mut state);
-}
-
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![text.to_string()];
-    }
-    let mut result = Vec::new();
-    for line in text.split('\n') {
-        let trimmed = line.trim_start();
-        let indent = &line[..line.len() - trimmed.len()];
-        let effective_width = width.saturating_sub(indent.len()).max(1);
-        let mut current = String::new();
-        for word in trimmed.split_whitespace() {
-            if current.is_empty() {
-                current = word.to_string();
-            } else if current.len() + 1 + word.len() > effective_width {
-                result.push(format!("{indent}{current}"));
-                current = word.to_string();
-            } else {
-                current.push(' ');
-                current.push_str(word);
-            }
-        }
-        if !current.is_empty() {
-            result.push(format!("{indent}{current}"));
-        } else {
-            result.push(line.to_string());
-        }
-    }
-    if result.is_empty() {
-        result.push(String::new());
-    }
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_wrap_text_basic() {
-        assert_eq!(wrap_text("hello world", 20), vec!["hello world"]);
-    }
-
-    #[test]
-    fn test_wrap_text_wraps_at_width() {
-        assert_eq!(wrap_text("hello world", 5), vec!["hello", "world"]);
-    }
-
-    #[test]
-    fn test_wrap_text_empty_string() {
-        assert_eq!(wrap_text("", 10), vec![""]);
-    }
-
-    #[test]
-    fn test_wrap_text_zero_width() {
-        assert_eq!(wrap_text("hello world", 0), vec!["hello world"]);
-    }
-
-    #[test]
-    fn test_wrap_text_exact_width() {
-        assert_eq!(wrap_text("hello world", 11), vec!["hello world"]);
-    }
-
-    #[test]
-    fn test_wrap_text_long_word() {
-        assert_eq!(wrap_text("superlongword", 5), vec!["superlongword"]);
-    }
-
-    #[test]
-    fn test_wrap_text_multiple_lines() {
-        let result = wrap_text("one two three four", 9);
-        assert_eq!(result, vec!["one two", "three", "four"]);
-    }
-
-    #[test]
-    fn test_wrap_text_preserves_leading_whitespace() {
-        assert_eq!(wrap_text("  hello world", 20), vec!["  hello world"]);
-        assert_eq!(wrap_text("    code here", 10), vec!["    code", "    here"]);
-    }
 }

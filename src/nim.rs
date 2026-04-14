@@ -1,10 +1,67 @@
 use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tracing::{debug, error, info};
 
 const BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
+
+static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    vec![
+        Tool {
+            r#type: "function".into(),
+            function: ToolFunction {
+                name: "read_file".into(),
+                description: "Read contents of a file".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string", "description": "File path to read" } },
+                    "required": ["path"]
+                }),
+            },
+        },
+        Tool {
+            r#type: "function".into(),
+            function: ToolFunction {
+                name: "write_file".into(),
+                description: "Write contents to a file".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path" },
+                        "content": { "type": "string", "description": "File content" }
+                    },
+                    "required": ["path", "content"]
+                }),
+            },
+        },
+        Tool {
+            r#type: "function".into(),
+            function: ToolFunction {
+                name: "run_command".into(),
+                description: "Run a shell command".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "command": { "type": "string", "description": "Shell command" } },
+                    "required": ["command"]
+                }),
+            },
+        },
+        Tool {
+            r#type: "function".into(),
+            function: ToolFunction {
+                name: "list_directory".into(),
+                description: "List files in a directory".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string", "description": "Directory path" } },
+                    "required": ["path"]
+                }),
+            },
+        },
+    ]
+});
 
 #[derive(Clone)]
 pub struct NimClient {
@@ -16,6 +73,8 @@ pub struct NimClient {
 pub struct Message {
     pub role: String,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -27,13 +86,13 @@ struct ChatRequest {
     stream: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct Tool {
     r#type: String,
     function: ToolFunction,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct ToolFunction {
     name: String,
     description: String,
@@ -57,12 +116,13 @@ pub struct ResponseMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct ToolCall {
+    pub id: Option<String>,
     pub function: ToolCallFunction,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct ToolCallFunction {
     pub name: String,
     pub arguments: String,
@@ -153,69 +213,7 @@ impl NimClient {
         tools_enabled: bool,
     ) -> Result<(String, Vec<ToolCall>), String> {
         info!(model, message_count = messages.len(), tools_enabled, "chat request");
-        let tools = if tools_enabled {
-            Some(vec![
-                Tool {
-                    r#type: "function".into(),
-                    function: ToolFunction {
-                        name: "read_file".into(),
-                        description: "Read contents of a file".into(),
-                        parameters: serde_json::json!({
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string", "description": "File path to read" }
-                            },
-                            "required": ["path"]
-                        }),
-                    },
-                },
-                Tool {
-                    r#type: "function".into(),
-                    function: ToolFunction {
-                        name: "write_file".into(),
-                        description: "Write contents to a file".into(),
-                        parameters: serde_json::json!({
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string", "description": "File path" },
-                                "content": { "type": "string", "description": "File content" }
-                            },
-                            "required": ["path", "content"]
-                        }),
-                    },
-                },
-                Tool {
-                    r#type: "function".into(),
-                    function: ToolFunction {
-                        name: "run_command".into(),
-                        description: "Run a shell command".into(),
-                        parameters: serde_json::json!({
-                            "type": "object",
-                            "properties": {
-                                "command": { "type": "string", "description": "Shell command" }
-                            },
-                            "required": ["command"]
-                        }),
-                    },
-                },
-                Tool {
-                    r#type: "function".into(),
-                    function: ToolFunction {
-                        name: "list_directory".into(),
-                        description: "List files in a directory".into(),
-                        parameters: serde_json::json!({
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string", "description": "Directory path" }
-                            },
-                            "required": ["path"]
-                        }),
-                    },
-                },
-            ])
-        } else {
-            None
-        };
+        let tools = if tools_enabled { Some(TOOLS.clone()) } else { None };
 
         let req = ChatRequest {
             model: model.to_string(),

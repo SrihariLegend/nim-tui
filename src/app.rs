@@ -58,36 +58,40 @@ impl Mode {
 }
 
 pub struct PendingTool {
-    pub tool_call: crate::nim::ToolCall,
-    pub remaining_calls: Vec<crate::nim::ToolCall>,
-    pub depth: u8,
+    pub(crate) tool_call: crate::nim::ToolCall,
+    pub(crate) remaining_calls: Vec<crate::nim::ToolCall>,
+    pub(crate) depth: u8,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChatEntry {
-    pub role: String,
-    pub content: String,
+    pub(crate) role: String,
+    pub(crate) content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_call_id: Option<String>,
 }
 
 pub struct App {
-    pub client: NimClient,
-    pub mode: Mode,
-    pub input: String,
-    pub cursor_pos: usize,
-    pub messages: Vec<ChatEntry>,
-    pub model: String,
-    pub models: Vec<String>,
-    pub model_picker_open: bool,
-    pub model_picker_index: usize,
-    pub loading: bool,
-    pub status: String,
-    pub scroll_offset: u16,
-    pub should_quit: bool,
-    pub api_tx: mpsc::Sender<ApiRequest>,
-    pub api_rx: mpsc::Receiver<ApiResult>,
-    pub stream_rx: Option<mpsc::Receiver<StreamToken>>,
-    pub pending_tool_confirmation: Option<PendingTool>,
-    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+    pub(crate) client: NimClient,
+    pub(crate) mode: Mode,
+    pub(crate) input: String,
+    pub(crate) cursor_pos: usize,
+    pub(crate) messages: Vec<ChatEntry>,
+    pub(crate) model: String,
+    pub(crate) models: Vec<String>,
+    pub(crate) model_picker_open: bool,
+    pub(crate) model_picker_index: usize,
+    pub(crate) loading: bool,
+    pub(crate) status: String,
+    pub(crate) scroll_offset: usize,
+    pub(crate) should_quit: bool,
+    pub(crate) api_tx: mpsc::Sender<ApiRequest>,
+    pub(crate) api_rx: mpsc::Receiver<ApiResult>,
+    pub(crate) stream_rx: Option<mpsc::Receiver<StreamToken>>,
+    pub(crate) pending_tool_confirmation: Option<PendingTool>,
+    pub(crate) cancel_token: Option<tokio_util::sync::CancellationToken>,
+    pub(crate) pending_tool_dispatch: Option<Vec<ToolCall>>,
+    conversation_cache: Option<Vec<Message>>,
 }
 
 fn truncate_str(s: &str, max: usize) -> &str {
@@ -176,6 +180,7 @@ impl App {
             messages: vec![ChatEntry {
                 role: "system".into(),
                 content: "Welcome to nim-tui! Type /help for commands. Tab to switch modes.".into(),
+                tool_call_id: None,
             }],
             model: "meta/llama-3.1-8b-instruct".into(),
             models: Vec::new(),
@@ -190,6 +195,8 @@ impl App {
             stream_rx: None,
             pending_tool_confirmation: None,
             cancel_token: None,
+            pending_tool_dispatch: None,
+            conversation_cache: None,
         }
     }
 
@@ -197,19 +204,46 @@ impl App {
         self.messages.push(ChatEntry {
             role: role.into(),
             content: content.into(),
+            tool_call_id: None,
         });
+        self.conversation_cache = None;
         self.scroll_offset = 0;
     }
 
-    pub fn conversation_messages(&self) -> Vec<Message> {
+    pub fn push_tool_result(&mut self, content: &str, tool_call_id: Option<String>) {
+        self.messages.push(ChatEntry {
+            role: "tool_result".into(),
+            content: content.into(),
+            tool_call_id,
+        });
+        self.conversation_cache = None;
+        self.scroll_offset = 0;
+    }
+
+    pub fn invalidate_conversation_cache(&mut self) {
+        self.conversation_cache = None;
+    }
+
+    pub fn conversation_messages(&mut self) -> Vec<Message> {
+        if let Some(cached) = &self.conversation_cache {
+            return cached.clone();
+        }
+        let msgs = self.build_conversation_messages();
+        self.conversation_cache = Some(msgs.clone());
+        msgs
+    }
+
+    fn build_conversation_messages(&self) -> Vec<Message> {
         let mut msgs = vec![Message {
             role: "system".into(),
             content: self.mode.system_prompt().into(),
+            tool_call_id: None,
         }];
 
         for e in &self.messages {
-            if e.role == "user" || e.role == "assistant" {
-                msgs.push(Message { role: e.role.clone(), content: e.content.clone() });
+            if matches!(e.role.as_str(), "user" | "assistant" | "tool" | "tool_result") {
+                let role = if e.role == "tool_result" { "tool" } else { &e.role };
+                msgs.push(Message { role: role.into(), content: e.content.clone(), tool_call_id: e.tool_call_id.clone() });
             }
         }
 
@@ -221,6 +255,7 @@ impl App {
             let trunc = Message {
                 role: "system".into(),
                 content: format!("[Earlier messages truncated. {omitted} messages omitted.]"),
+                tool_call_id: None,
             };
             msgs.insert(0, trunc);
             msgs.insert(0, system_prompt);
@@ -265,7 +300,7 @@ impl App {
             let (tok_tx, tok_rx) = mpsc::channel::<StreamToken>(64);
             self.stream_rx = Some(tok_rx);
             // Create placeholder assistant message
-            self.messages.push(ChatEntry { role: "assistant".into(), content: String::new() });
+            self.messages.push(ChatEntry { role: "assistant".into(), content: String::new(), tool_call_id: None });
             let client = self.client.clone();
             let model = self.model.clone();
             tokio::spawn(async move {
@@ -313,7 +348,7 @@ impl App {
 
             // Safe tools: execute immediately
             let result = self.execute_tool(&tc, depth).await;
-            self.push_msg("tool_result", &result);
+            self.push_tool_result(&result, tc.id.clone());
             self.feed_tool_result_to_model(result, remaining, depth).await;
             return;
         }
@@ -322,7 +357,7 @@ impl App {
     pub async fn confirm_pending_tool(&mut self) {
         if let Some(pending) = self.pending_tool_confirmation.take() {
             let result = self.execute_tool(&pending.tool_call, pending.depth).await;
-            self.push_msg("tool_result", &result);
+            self.push_tool_result(&result, pending.tool_call.id.clone());
             self.feed_tool_result_to_model(result, pending.remaining_calls, pending.depth).await;
         }
     }
@@ -458,22 +493,33 @@ impl App {
         result
     }
 
-    async fn feed_tool_result_to_model(&mut self, result: String, remaining: Vec<ToolCall>, depth: u8) {
-        let mut msgs = self.conversation_messages();
-        msgs.push(Message { role: "tool".into(), content: result });
+    async fn feed_tool_result_to_model(&mut self, _result: String, remaining: Vec<ToolCall>, depth: u8) {
+        // tool result is already in self.messages via push_msg("tool_result", ...)
+        let msgs = self.conversation_messages();
         self.status = "Processing tool result...".into();
-        match self.client.chat(&self.model, &msgs, true).await {
-            Ok((content, next_tool_calls)) => {
-                if !content.is_empty() { self.push_msg("assistant", &content); }
-                let mut all_calls = next_tool_calls;
-                all_calls.extend(remaining);
-                if !all_calls.is_empty() {
-                    Box::pin(self.handle_tool_calls(all_calls, depth + 1)).await;
-                }
-            }
-            Err(e) => self.push_msg("error", &format!("Error: {e}")),
+        self.loading = true;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.cancel_token = Some(cancel.clone());
+        let req = ApiRequest { model: self.model.clone(), messages: msgs, tools_enabled: true, cancel };
+        if self.api_tx.send(req).await.is_err() {
+            self.push_msg("error", "API worker unavailable");
+            self.loading = false;
+            self.status.clear();
         }
-        self.status.clear();
+        // remaining calls will be merged with next API response's tool_calls
+        if !remaining.is_empty() {
+            let existing = self.pending_tool_dispatch.get_or_insert_with(Vec::new);
+            existing.extend(remaining);
+        }
+        // depth tracking: store for next dispatch
+        let _ = depth;
+    }
+
+    /// Drain pending_tool_dispatch and invoke handle_tool_calls.
+    pub async fn dispatch_pending_tool_calls(&mut self) {
+        if let Some(calls) = self.pending_tool_dispatch.take() {
+            self.handle_tool_calls(calls, 0).await;
+        }
     }
 
     pub fn cancel_current_request(&mut self) {
@@ -484,42 +530,47 @@ impl App {
         self.push_msg("system", "Request cancelled");
     }
 
-    pub fn save_session(&mut self) {
+    pub async fn save_session(&mut self) {
         let path = dirs::data_local_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("nim-tui")
             .join("session.json");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match serde_json::to_string(&self.messages) {
-            Ok(json) => match std::fs::write(&path, json) {
-                Ok(_) => self.push_msg("system", &format!("Session saved ({} messages)", self.messages.len())),
-                Err(e) => self.push_msg("error", &format!("Save failed: {e}")),
-            },
-            Err(e) => self.push_msg("error", &format!("Serialize failed: {e}")),
+        let json = match serde_json::to_string(&self.messages) {
+            Ok(j) => j,
+            Err(e) => { self.push_msg("error", &format!("Serialize failed: {e}")); return; }
+        };
+        let n = self.messages.len();
+        match tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+            std::fs::write(&path, json)
+        }).await {
+            Ok(Ok(_)) => self.push_msg("system", &format!("Session saved ({n} messages)")),
+            Ok(Err(e)) => self.push_msg("error", &format!("Save failed: {e}")),
+            Err(e) => self.push_msg("error", &format!("Save task failed: {e}")),
         }
     }
 
-    pub fn load_session(&mut self) {
+    pub async fn load_session(&mut self) {
         let path = dirs::data_local_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("nim-tui")
             .join("session.json");
-        if !path.exists() {
-            self.push_msg("system", "No saved session found");
-            return;
-        }
-        match std::fs::read_to_string(&path) {
-            Err(e) => self.push_msg("error", &format!("Load failed: {e}")),
-            Ok(json) => match serde_json::from_str::<Vec<ChatEntry>>(&json) {
+        match tokio::task::spawn_blocking(move || {
+            if !path.exists() { return Ok(None); }
+            std::fs::read_to_string(&path).map(Some)
+        }).await {
+            Ok(Ok(None)) => self.push_msg("system", "No saved session found"),
+            Ok(Ok(Some(json))) => match serde_json::from_str::<Vec<ChatEntry>>(&json) {
                 Err(e) => self.push_msg("error", &format!("Corrupt session file: {e}")),
                 Ok(msgs) => {
                     let n = msgs.len();
                     self.messages = msgs;
+                    self.conversation_cache = None;
                     self.push_msg("system", &format!("Session loaded ({n} messages)"));
                 }
             },
+            Ok(Err(e)) => self.push_msg("error", &format!("Load failed: {e}")),
+            Err(e) => self.push_msg("error", &format!("Load task failed: {e}")),
         }
     }
 
@@ -531,6 +582,7 @@ impl App {
                     Ok(StreamToken::Token(tok)) => {
                         if let Some(last) = self.messages.iter_mut().rev().find(|m| m.role == "assistant") {
                             last.content.push_str(&tok);
+                            self.conversation_cache = None;
                         }
                     }
                     Ok(StreamToken::Done) => {
@@ -542,6 +594,7 @@ impl App {
                     Ok(StreamToken::Error(e)) => {
                         if let Some(last) = self.messages.iter_mut().rev().find(|m| m.role == "assistant") {
                             last.content.push_str(&format!("\n[Stream interrupted: {e}]"));
+                            self.conversation_cache = None;
                         }
                         self.loading = false;
                         self.status.clear();
@@ -570,8 +623,7 @@ impl App {
                         self.push_msg("assistant", &result.content);
                     }
                     if !result.tool_calls.is_empty() {
-                        // tool_calls handled via handle_tool_calls — not yet wired here
-                        let _ = result.tool_calls;
+                        self.pending_tool_dispatch = Some(result.tool_calls);
                     }
                 }
             }
@@ -646,19 +698,25 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[1].role, "user");
 
-        // system/tool/error messages NOT included
+        // system/error messages NOT included; tool/tool_result ARE included
         app.push_msg("system", "sys note");
-        app.push_msg("tool", "tool output");
         app.push_msg("error", "err msg");
         let msgs = app.conversation_messages();
         assert_eq!(msgs.len(), 2); // still just system prompt + user
+
+        // tool_result IS included (mapped to role "tool")
+        app.push_msg("tool_result", "tool output");
+        let msgs = app.conversation_messages();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2].role, "tool");
 
         // Insertion order preserved
         app.push_msg("assistant", "hello");
         app.push_msg("user", "world");
         let msgs = app.conversation_messages();
-        assert_eq!(msgs[2].role, "assistant");
-        assert_eq!(msgs[3].role, "user");
+        // msgs: [system_prompt, user("hi"), tool("tool output"), assistant("hello"), user("world")]
+        assert_eq!(msgs[3].role, "assistant");
+        assert_eq!(msgs[4].role, "user");
     }
 
     #[test]

@@ -26,6 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_writer(non_blocking)
         .with_ansi(false)
         .init();
+    let _ = dotenvy::dotenv(); // load .env if present; ignore error if absent
     let cfg = config::load();
     let api_key = env::var("NVIDIA_API_KEY")
         .ok()
@@ -50,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         terminal.draw(|f| ui::draw(f, &app))?;
 
         app.try_receive_api_result();
+        app.dispatch_pending_tool_calls().await;
 
         if !event::poll(std::time::Duration::from_millis(50))? {
             continue;
@@ -110,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 KeyCode::Tab => {
                     let old_label = app.mode.label().to_string();
                     app.mode = app.mode.cycle();
+                    app.invalidate_conversation_cache();
                     info!(from = %old_label, to = %app.mode.label(), "mode transition");
                     app.status = format!("{} mode", app.mode.label());
                     if matches!(app.mode, app::Mode::Build) {
@@ -163,7 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 KeyCode::Up => {
-                    app.scroll_offset = app.scroll_offset.saturating_add(3).min(u16::MAX / 2);
+                    app.scroll_offset = app.scroll_offset.saturating_add(3);
                 }
                 KeyCode::Down => {
                     app.scroll_offset = app.scroll_offset.saturating_sub(3);

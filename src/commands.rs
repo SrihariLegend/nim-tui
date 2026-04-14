@@ -59,6 +59,7 @@ pub async fn handle_command(app: &mut App) -> CmdResult {
         "/mode" => {
             info!(command = %cmd, "command executed");
             app.mode = app.mode.cycle();
+            app.invalidate_conversation_cache();
             let label = app.mode.label();
             if app.mode == Mode::Build {
                 app.push_msg("system", &format!("Switched to {label} mode (tools enabled)\n⚠ Build mode: the AI can read/write files and run commands on your system."));
@@ -67,8 +68,8 @@ pub async fn handle_command(app: &mut App) -> CmdResult {
             }
         }
         "/quit" => { info!(command = %cmd, "command executed"); app.should_quit = true },
-        "/save" => { info!(command = %cmd, "command executed"); app.save_session() },
-        "/load" => { info!(command = %cmd, "command executed"); app.load_session() },
+        "/save" => { info!(command = %cmd, "command executed"); app.save_session().await },
+        "/load" => { info!(command = %cmd, "command executed"); app.load_session().await },
         _ => {
             warn!(command = %cmd, "unknown command attempted");
             // Unknown command: restore input and pass through to AI as a regular message
