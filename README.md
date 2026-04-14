@@ -1,19 +1,30 @@
 # nim-tui
 
-Minimal terminal UI chat client for the [NVIDIA NIM API](https://build.nvidia.com/), inspired by Kiro/Claude Code.
+Minimal terminal chat client for the [NVIDIA NIM API](https://build.nvidia.com/).
 
 ## Features
 
-- **3 modes**: Chat (conversation), Plan (task breakdown), Build (agentic with tool calls)
-- **Build mode tools**: Read/write files, run shell commands, list directories — results fed back to the model for continuation
-- **Model picker**: Browse and switch between all available NIM models at runtime
-- **Slash commands**: `/help`, `/clear`, `/models`, `/model`, `/mode`, `/quit`
+- 3 modes: Chat, Plan, Build (agentic with tool calls)
+- Streaming responses (SSE) in Chat and Plan modes
+- Build mode tools: read/write files, run commands, list directories
+- Tool confirmation prompts for destructive operations
+- Model picker: browse and switch NIM models at runtime
+- Session save/load
+- Config file support (`~/.config/nim-tui/config.toml`)
+- `.env` file support via dotenvy
 
 ## Setup
 
 ```bash
 export NVIDIA_API_KEY=nvapi-your-key-here
 cargo run
+```
+
+Or create a config file at `~/.config/nim-tui/config.toml`:
+
+```toml
+api_key = "nvapi-your-key-here"
+default_model = "meta/llama-3.1-8b-instruct"
 ```
 
 Get a free API key at [build.nvidia.com](https://build.nvidia.com/).
@@ -24,9 +35,11 @@ Get a free API key at [build.nvidia.com](https://build.nvidia.com/).
 |-----|--------|
 | Tab | Cycle mode (Chat → Plan → Build) |
 | Enter | Send message / execute slash command |
+| Shift+Enter | Insert newline |
 | ↑ / ↓ | Scroll chat history |
 | ← / → | Move cursor in input |
-| Ctrl+C / Esc | Quit |
+| Esc | Cancel request / close picker / quit |
+| Ctrl+C | Quit |
 
 ### Model Picker (opened via `/models`)
 
@@ -36,24 +49,37 @@ Get a free API key at [build.nvidia.com](https://build.nvidia.com/).
 | Enter | Select model |
 | Esc | Close picker |
 
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `/help` | Show help |
+| `/clear` | Clear conversation |
+| `/models` | List & pick a model |
+| `/model` | Show current model |
+| `/mode` | Cycle mode |
+| `/save` | Save session to disk |
+| `/load` | Load session from disk |
+| `/quit` | Exit |
+
 ## Modes
 
 | Mode | Description | Tools |
 |------|-------------|-------|
-| **Chat** | General conversation | ❌ |
-| **Plan** | Breaks down tasks into steps, no execution | ❌ |
-| **Build** | Agentic mode — reads/writes files, runs commands | ✅ |
+| Chat | General conversation | — |
+| Plan | Task breakdown, no execution | — |
+| Build | Agentic — reads/writes files, runs commands | ✓ |
 
 ## Build Mode Tools
-
-When in Build mode, the model can invoke these tools which execute locally:
 
 | Tool | Description |
 |------|-------------|
 | `read_file` | Read contents of a file |
-| `write_file` | Write contents to a file (creates parent directories) |
+| `write_file` | Write contents to a file (creates parent dirs) |
 | `run_command` | Execute a shell command |
 | `list_directory` | List entries in a directory |
+
+Destructive tools (`write_file`, `run_command`) require `y/n` confirmation. All tool paths are restricted to the working directory.
 
 ## Architecture
 
@@ -63,26 +89,19 @@ src/
 ├── app.rs        # Application state, mode logic, tool execution
 ├── nim.rs        # NVIDIA NIM API client and types
 ├── commands.rs   # Slash command handler
-└── ui.rs         # TUI rendering and layout
+├── channels.rs   # Message types for async API communication
+├── config.rs     # Config file loading
+└── ui.rs         # TUI rendering
 ```
 
-Single-threaded async event loop using `tokio` + `ratatui` + `crossterm`. See [AGENTS.md](AGENTS.md) for detailed architecture notes.
+Async event loop using `tokio` + `ratatui` + `crossterm`. API calls run on a background worker task. Streaming uses SSE via `reqwest`. See [AGENTS.md](AGENTS.md) for detailed architecture notes.
 
-## Configuration
+## Security
 
-| Setting | Source | Default |
-|---------|--------|---------|
-| API Key | `NVIDIA_API_KEY` env var | (required) |
-| Model | Runtime selection via `/models` | `meta/llama-3.1-8b-instruct` |
-| Mode | Tab key or `/mode` command | Chat |
-
-## Security Considerations
-
-Build mode tools execute with the same permissions as the nim-tui process:
-- `run_command` runs arbitrary shell commands without confirmation
-- `write_file` can write to any accessible path
-
-Use Build mode with the same caution you'd apply to any agentic coding tool.
+- `run_command` and `write_file` require user confirmation
+- All file tool paths are validated against the working directory (no traversal)
+- A basic safety filter blocks obviously dangerous commands (`rm -rf /`, `sudo`, etc.)
+- API key is read from env var, config file, or `.env` — never hardcoded
 
 ## License
 
